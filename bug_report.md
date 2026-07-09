@@ -493,3 +493,184 @@ Changed `stats.get()` to derive count and revenue directly from confirmed bookin
 ### Verification
 
 - Regression test: `tests/test_regression_concurrency.py::test_stats_after_concurrent_booking_burst`
+
+---
+
+## Bug: Duplicate username in same organization returned 201 instead of 409
+
+### Location
+
+- File: `app/routers/auth.py`
+- Function: `register`
+
+### Incorrect behavior
+
+Registering an existing username in the same organization returned HTTP 201 with the existing user's data (id, role) instead of `409 USERNAME_TAKEN`. Anyone could probe accounts and the spec-mandated error was never raised.
+
+### Root cause
+
+The route treated an existing `(org_id, username)` row as an idempotent success and returned it, instead of rejecting the registration.
+
+### Fix
+
+Raise `AppError(409, "USERNAME_TAKEN", ...)` when the username already exists in the organization.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_a_duplicate_username_same_org_rejected`
+- Pre-fix: HTTP 201 with existing user body. Post-fix: HTTP 409 `USERNAME_TAKEN`.
+
+---
+
+## Bug: Concurrent registration raced (500s, duplicate-user risk)
+
+### Location
+
+- File: `app/routers/auth.py`
+- Function: `register`
+
+### Incorrect behavior
+
+Simultaneous registrations for the same new organization returned HTTP 500 for all but one request (unique-name `IntegrityError` was unhandled). Simultaneous duplicate-username registrations could also race the check-then-insert sequence.
+
+### Root cause
+
+The find-or-create-organization / username-uniqueness-check / insert-user sequence was not atomic and `IntegrityError` was never caught.
+
+### Fix
+
+Serialized the sequence behind a module-level registration lock (single-process app, same pattern as booking locks) and added `IntegrityError` handling as a backstop: a lost org-creation race joins the existing org as `member`; a lost user-insert race returns `409 USERNAME_TAKEN`.
+
+### Verification
+
+- Regression tests: `tests/test_regression_remaining.py::test_ab_concurrent_duplicate_registration`, `::test_ac_concurrent_new_org_creation`
+- Pre-fix: 3×HTTP 500 on concurrent new-org creation. Post-fix: one org row, exactly one admin, remaining users `member`, no 5xx.
+
+---
+
+## Bug: `GET /bookings` ignored the `limit` parameter
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `list_bookings`
+
+### Incorrect behavior
+
+`GET /bookings?limit=2` still returned up to 10 items per page; the offset used the requested `limit` while the page size was hardcoded, so pages could overlap or skip for any `limit != 10`.
+
+### Root cause
+
+`.limit(10)` was hardcoded instead of using the validated `limit` query parameter.
+
+### Fix
+
+Changed to `.limit(limit)`.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_pagination_respects_limit_param`
+- Post-fix: `limit=2` returns 2 items on page 1, 1 item on page 2, no overlap.
+
+---
+
+## Bug: Usage report stayed stale after booking creation
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `create_booking`
+
+### Incorrect behavior
+
+After a usage report was cached, creating a new booking did not appear in subsequent report calls (rule 12: "The report reflects the current state immediately"). Cancellation already invalidated the cache; creation did not.
+
+### Root cause
+
+`create_booking` invalidated the availability cache but never called `cache.invalidate_report(...)`.
+
+### Fix
+
+Added `cache.invalidate_report(user.org_id)` after the successful commit, mirroring `cancel_booking`.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_l_report_updates_immediately`
+- Pre-fix: report showed 0 bookings after creation. Post-fix: creation and cancellation both reflected immediately.
+
+---
+
+## Bug: Malformed booking datetime returned HTTP 500
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `create_booking`
+
+### Incorrect behavior
+
+`POST /bookings` with `start_time: "not-a-date"` returned HTTP 500 (unhandled `ValueError`), violating liveness and the error contract.
+
+### Root cause
+
+`parse_input_datetime` raises `ValueError` for non-ISO strings and the route did not handle it.
+
+### Fix
+
+Wrapped parsing in `try/except ValueError` and raised `AppError(400, "INVALID_BOOKING_WINDOW", "Invalid datetime format")`, consistent with the availability endpoint's invalid-date handling.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_z_malformed_datetime_not_500`
+- Pre-fix: HTTP 500. Post-fix: HTTP 400 `INVALID_BOOKING_WINDOW`.
+
+---
+
+## Bug: Signed tokens with missing/invalid claims returned HTTP 500
+
+### Location
+
+- File: `app/auth.py` (`get_token_payload`, `get_current_user`), `app/routers/auth.py` (`refresh`)
+
+### Incorrect behavior
+
+A correctly signed access token missing the `sub` claim (or with a non-numeric `sub`) caused `int(payload["sub"])` to raise `KeyError`/`ValueError`, returning HTTP 500 instead of 401. The compose file ships a known dev `JWT_SECRET`, so such tokens are craftable.
+
+### Root cause
+
+Required claims (`sub`, `jti`) were never validated before use.
+
+### Fix
+
+`get_token_payload` now rejects tokens missing `sub` or `jti` with 401; `get_current_user` and the refresh endpoint parse `sub` defensively and return 401 `UNAUTHORIZED` on invalid claims.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_f_missing_and_malformed_tokens_401`
+- Pre-fix: HTTP 500 for a signed token without `sub`. Post-fix: HTTP 401 for all malformed-token variants.
+
+---
+
+## Bug: Notification lock-ordering deadlock froze the service
+
+### Location
+
+- File: `app/services/notifications.py`
+- Function: `notify_created`, `notify_cancelled`
+
+### Incorrect behavior
+
+A booking creation and a cancellation processed at the same time could deadlock permanently: every later request that sent a notification then blocked forever, freezing `POST /bookings` and `POST /bookings/{id}/cancel` (liveness rule 16).
+
+### Root cause
+
+`notify_created` acquired `_email_lock` then `_audit_lock` (nested); `notify_cancelled` acquired them nested in the opposite order (`_audit_lock` then `_email_lock`) — a classic lock-ordering deadlock, made near-certain by the 0.1–0.12 s sleeps held inside the locks.
+
+### Fix
+
+Un-nested the acquisitions: each function takes one lock at a time (email write, release, then audit write, release). Side-effect order and the simulated sleeps are preserved.
+
+### Verification
+
+- Regression test: `tests/test_regression_remaining.py::test_notification_locks_do_not_deadlock` (isolated subprocess with barrier-synchronized concurrent create/cancel notifications)
+- Pre-fix: probe deadlocked (exit 1). Post-fix: completes in under a second of lock time.

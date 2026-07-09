@@ -22,14 +22,17 @@ def _write_audit(kind: str, booking) -> None:
 
 
 def notify_created(booking) -> None:
+    # Locks are acquired one at a time (never nested): the previous nested
+    # acquisition used the opposite order to notify_cancelled, which could
+    # deadlock two concurrent requests permanently.
     with _email_lock:
         _send_email("created", booking)
-        with _audit_lock:
-            _write_audit("created", booking)
+    with _audit_lock:
+        _write_audit("created", booking)
 
 
 def notify_cancelled(booking) -> None:
     with _audit_lock:
         _write_audit("cancelled", booking)
-        with _email_lock:
-            _send_email("cancelled", booking)
+    with _email_lock:
+        _send_email("cancelled", booking)

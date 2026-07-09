@@ -63,8 +63,11 @@ def create_booking(
 ):
     ratelimit.record_and_check(user.id)
 
-    start = parse_input_datetime(payload.start_time)
-    end = parse_input_datetime(payload.end_time)
+    try:
+        start = parse_input_datetime(payload.start_time)
+        end = parse_input_datetime(payload.end_time)
+    except ValueError:
+        raise AppError(400, "INVALID_BOOKING_WINDOW", "Invalid datetime format")
     now = datetime.utcnow()
 
     if end <= start:
@@ -107,6 +110,7 @@ def create_booking(
             db.refresh(booking)
 
     cache.invalidate_availability(room.id, start.date().isoformat())
+    cache.invalidate_report(user.org_id)
     notifications.notify_created(booking)
 
     return serialize_booking(booking)
@@ -124,7 +128,7 @@ def list_bookings(
     items = (
         base.order_by(Booking.start_time.asc(), Booking.id.asc())
         .offset((page - 1) * limit)
-        .limit(10)
+        .limit(limit)
         .all()
     )
     return {
