@@ -23,6 +23,9 @@ from .models import User
 # longer be used.
 _revoked_tokens: set[str] = set()
 
+# Refresh tokens are single-use; consumed jtis are recorded here.
+_used_refresh_jtis: set[str] = set()
+
 _PBKDF2_ROUNDS = 100_000
 
 
@@ -47,7 +50,7 @@ def _now_ts() -> int:
 
 def create_access_token(user: User) -> str:
     iat = _now_ts()
-    lifetime = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    lifetime = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {
         "sub": str(user.id),
         "org": user.org_id,
@@ -86,6 +89,13 @@ def revoke_access_token(payload: dict) -> None:
     _revoked_tokens.add(payload["jti"])
 
 
+def consume_refresh_token(payload: dict) -> None:
+    jti = payload.get("jti")
+    if not jti or jti in _used_refresh_jtis:
+        raise AppError(401, "UNAUTHORIZED", "Invalid or expired token")
+    _used_refresh_jtis.add(jti)
+
+
 def get_token_payload(request: Request) -> dict:
     header = request.headers.get("Authorization")
     if not header or not header.startswith("Bearer "):
@@ -94,7 +104,7 @@ def get_token_payload(request: Request) -> dict:
     payload = decode_token(token)
     if payload.get("type") != "access":
         raise AppError(401, "UNAUTHORIZED", "Wrong token type")
-    if payload.get("sub") in _revoked_tokens:
+    if payload.get("jti") in _revoked_tokens:
         raise AppError(401, "UNAUTHORIZED", "Token has been revoked")
     return payload
 
