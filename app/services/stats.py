@@ -1,30 +1,13 @@
-"""Live per-room booking statistics.
+"""Live per-room booking statistics derived from committed bookings."""
+from sqlalchemy.orm import Session
 
-Confirmed-booking counts and revenue are tracked incrementally so the stats
-endpoint can serve them without re-aggregating the whole booking table.
-"""
-import time
-
-_stats: dict[int, dict] = {}
+from ..models import Booking
 
 
-def _aggregate_pause() -> None:
-    time.sleep(0.1)
-
-
-def record_create(room_id: int, price_cents: int) -> None:
-    current = _stats.get(room_id, {"count": 0, "revenue": 0})
-    count, revenue = current["count"], current["revenue"]
-    _aggregate_pause()
-    _stats[room_id] = {"count": count + 1, "revenue": revenue + price_cents}
-
-
-def record_cancel(room_id: int, price_cents: int) -> None:
-    current = _stats.get(room_id, {"count": 0, "revenue": 0})
-    count, revenue = current["count"], current["revenue"]
-    _aggregate_pause()
-    _stats[room_id] = {"count": max(0, count - 1), "revenue": revenue - price_cents}
-
-
-def get(room_id: int) -> dict:
-    return _stats.get(room_id, {"count": 0, "revenue": 0})
+def get(db: Session, room_id: int) -> dict:
+    rows = (
+        db.query(Booking)
+        .filter(Booking.room_id == room_id, Booking.status == "confirmed")
+        .all()
+    )
+    return {"count": len(rows), "revenue": sum(row.price_cents for row in rows)}

@@ -1,0 +1,416 @@
+{
+  "info": {
+    "_postman_id": "cowork-bug-fixes-manual-test",
+    "name": "CoWork — Bug Fixes Manual Test",
+    "description": "Manual workflow to verify the three fixed booking bugs:\n1. Pagination (GET /bookings?page=1)\n2. Booking detail start_time (GET /bookings/{id})\n3. Availability cache after cancel (GET /rooms/{id}/availability)\n\nBase URL: http://localhost:8000\nDefault credentials are in collection variables. Change org_name if you get duplicate conflicts.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:8000" },
+    { "key": "org_name", "value": "postman_test_org" },
+    { "key": "admin_user", "value": "postman_admin" },
+    { "key": "member_user", "value": "postman_member" },
+    { "key": "password", "value": "pass123" },
+    { "key": "admin_token", "value": "" },
+    { "key": "member_token", "value": "" },
+    { "key": "room_id", "value": "" },
+    { "key": "booking_id", "value": "" },
+    { "key": "booking_date", "value": "2026-08-25" },
+    { "key": "booking_start", "value": "2026-08-25T10:00:00Z" },
+    { "key": "booking_end", "value": "2026-08-25T12:00:00Z" }
+  ],
+  "item": [
+    {
+      "name": "0. Health Check",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/health"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "pm.test('Body is ok', () => {",
+              "    pm.expect(pm.response.json()).to.eql({ status: 'ok' });",
+              "});"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Register Admin (new org)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"org_name\": \"{{org_name}}\",\n  \"username\": \"{{admin_user}}\",\n  \"password\": \"{{password}}\"\n}"
+        },
+        "url": "{{base_url}}/auth/register"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.test('Role is admin', () => pm.expect(body.role).to.eql('admin'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Login Admin",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"org_name\": \"{{org_name}}\",\n  \"username\": \"{{admin_user}}\",\n  \"password\": \"{{password}}\"\n}"
+        },
+        "url": "{{base_url}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('admin_token', body.access_token);",
+              "pm.test('Admin token saved', () => pm.expect(body.access_token).to.be.a('string').and.not.empty);"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Create Room (admin)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{admin_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"Postman Meeting Room\",\n  \"capacity\": 10,\n  \"hourly_rate_cents\": 1000\n}"
+        },
+        "url": "{{base_url}}/rooms"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('room_id', String(body.id));",
+              "pm.test('Room ID saved', () => pm.expect(body.id).to.be.a('number'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Register Member (same org)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"org_name\": \"{{org_name}}\",\n  \"username\": \"{{member_user}}\",\n  \"password\": \"{{password}}\"\n}"
+        },
+        "url": "{{base_url}}/auth/register"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 201', () => pm.response.to.have.status(201));",
+              "pm.test('Role is member', () => pm.expect(pm.response.json().role).to.eql('member'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Login Member",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"org_name\": \"{{org_name}}\",\n  \"username\": \"{{member_user}}\",\n  \"password\": \"{{password}}\"\n}"
+        },
+        "url": "{{base_url}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('member_token', body.access_token);",
+              "pm.test('Member token saved', () => pm.expect(body.access_token).to.be.a('string').and.not.empty);"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Create Booking (member)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"room_id\": {{room_id}},\n  \"start_time\": \"{{booking_start}}\",\n  \"end_time\": \"{{booking_end}}\"\n}"
+        },
+        "url": "{{base_url}}/bookings"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 201', () => pm.response.to.have.status(201));",
+              "const body = pm.response.json();",
+              "pm.collectionVariables.set('booking_id', String(body.id));",
+              "pm.test('Price is 2000 cents', () => pm.expect(body.price_cents).to.eql(2000));",
+              "pm.test('Status confirmed', () => pm.expect(body.status).to.eql('confirmed'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. BUG 1 — List Bookings page=1",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/bookings?page=1&limit=10"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('total >= 1', () => pm.expect(body.total).to.be.at.least(1));",
+              "pm.test('items is NOT empty (pagination fix)', () => pm.expect(body.items.length).to.be.above(0));",
+              "const bookingId = parseInt(pm.collectionVariables.get('booking_id'), 10);",
+              "pm.test('Created booking appears in items', () => {",
+              "    const ids = body.items.map(i => i.id);",
+              "    pm.expect(ids).to.include(bookingId);",
+              "});"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. BUG 2 — Get Booking by ID",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/bookings/{{booking_id}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('start_time is booking start (not created_at)', () => {",
+              "    pm.expect(body.start_time).to.include('2026-08-25T10:00:00');",
+              "    pm.expect(body.start_time).to.not.eql(body.created_at);",
+              "});",
+              "pm.test('end_time is correct', () => {",
+              "    pm.expect(body.end_time).to.include('2026-08-25T12:00:00');",
+              "});"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "9. BUG 3 — Availability BEFORE cancel",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/rooms/{{room_id}}/availability?date={{booking_date}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('busy has one interval before cancel', () => pm.expect(body.busy.length).to.eql(1));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "10. Cancel Booking (member)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/bookings/{{booking_id}}/cancel"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Status cancelled', () => pm.expect(body.status).to.eql('cancelled'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "11. BUG 3 — Availability AFTER cancel",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/rooms/{{room_id}}/availability?date={{booking_date}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('busy is empty after cancel (cache fix)', () => pm.expect(body.busy).to.eql([]));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "12. Get Booking After Cancel",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/bookings/{{booking_id}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Status cancelled', () => pm.expect(body.status).to.eql('cancelled'));",
+              "pm.test('Exactly one refund', () => pm.expect(body.refunds.length).to.eql(1));",
+              "pm.test('start_time still correct', () => pm.expect(body.start_time).to.include('2026-08-25T10:00:00'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Optional — Room Stats After Cancel",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{member_token}}" }
+        ],
+        "url": "{{base_url}}/rooms/{{room_id}}/stats"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Zero confirmed bookings', () => pm.expect(body.total_confirmed_bookings).to.eql(0));",
+              "pm.test('Zero revenue', () => pm.expect(body.total_revenue_cents).to.eql(0));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Optional — Usage Report After Cancel (admin)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{admin_token}}" }
+        ],
+        "url": "{{base_url}}/admin/usage-report?from={{booking_date}}&to={{booking_date}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "const room = body.rooms.find(r => String(r.room_id) === pm.collectionVariables.get('room_id'));",
+              "pm.test('Room found in report', () => pm.expect(room).to.be.an('object'));",
+              "pm.test('Zero confirmed bookings', () => pm.expect(room.confirmed_bookings).to.eql(0));",
+              "pm.test('Zero revenue', () => pm.expect(room.revenue_cents).to.eql(0));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ]
+    }
+  ]
+}

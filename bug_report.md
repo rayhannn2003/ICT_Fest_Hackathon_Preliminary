@@ -288,3 +288,208 @@ Added `refund_amount_cents()` using half-up integer math `(price_cents * refund_
 
 - Regression tests: `test_refund_half_cent_rounding`, `test_cancel_response_matches_refund_log`
 - `101 × 50% = 51`, `1 × 50% = 1`
+
+---
+
+## Bug: Member could read another member's booking in the same organization
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `get_booking`
+
+### Incorrect behavior
+
+`GET /bookings/{id}` returned HTTP 200 for a member requesting another member's booking in the same organization.
+
+### Root cause
+
+The booking lookup filtered only by organization (`Room.org_id`) and not by `Booking.user_id` for non-admin callers.
+
+### Fix
+
+Added `Booking.user_id == current_user.id` to the query when the caller is not an admin.
+
+### Verification
+
+- Regression test: `tests/test_regression_multitenancy.py::test_member_cannot_read_another_members_booking`
+- Manual API: member reading another member's booking returns HTTP 404 `BOOKING_NOT_FOUND`
+
+---
+
+## Bug: Export accepted cross-organization room IDs
+
+### Location
+
+- File: `app/routers/admin.py`, `app/services/export.py`
+- Function: `export`, `generate_export`
+
+### Incorrect behavior
+
+`GET /admin/export?room_id={other_org_room}&include_all=true` returned HTTP 200 with rows from another organization's room.
+
+### Root cause
+
+The export endpoint did not validate that a supplied `room_id` belonged to the caller's organization, and `generate_export` used `fetch_bookings_raw()` without an organization filter when `include_all=true`.
+
+### Fix
+
+Validated `room_id` against `admin.org_id` in the export endpoint (404 `ROOM_NOT_FOUND` when missing), and routed `include_all` exports through `_fetch_scoped()` so rows are always organization-scoped.
+
+### Verification
+
+- Regression test: `tests/test_regression_multitenancy.py::test_export_does_not_leak_cross_org_rows`
+- Manual API: cross-org room export returns HTTP 404 `ROOM_NOT_FOUND`
+
+---
+
+## Bug: Concurrent room bookings could all succeed
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `_has_conflict`, `create_booking`
+
+### Incorrect behavior
+
+Five simultaneous `POST /bookings` requests for the same room and interval could all return HTTP 201.
+
+### Root cause
+
+Conflict checking and insertion were separated by artificial `time.sleep()` delays, and the overlap check used `<=` instead of strict `<`. There was no lock around the check-and-insert transaction.
+
+### Fix
+
+Removed request-path sleeps, corrected overlap to `existing.start < new.end and new.start < existing.end`, and wrapped conflict check, quota check, insert, and commit in per-room and per-user locks.
+
+### Verification
+
+- Regression test: `tests/test_regression_concurrency.py::test_concurrent_identical_room_bookings`
+- Pre-fix: 5×201; after fix: 1×201 and 4×409 `ROOM_CONFLICT`
+
+---
+
+## Bug: Concurrent quota enforcement race
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `_check_quota`, `create_booking`
+
+### Incorrect behavior
+
+Four simultaneous bookings inside the 24-hour quota window could all succeed instead of allowing only three.
+
+### Root cause
+
+Quota counting and booking insertion were not atomic; concurrent requests could all observe a count below the limit before any commit.
+
+### Fix
+
+Performed quota check and booking commit inside the same per-user lock used for booking creation.
+
+### Verification
+
+- Regression test: `tests/test_regression_concurrency.py::test_concurrent_quota_enforcement`
+- After fix: 3×201 and 1×409 `QUOTA_EXCEEDED`
+
+---
+
+## Bug: Rate limiter was not thread-safe
+
+### Location
+
+- File: `app/services/ratelimit.py`
+- Function: `record_and_check`
+
+### Incorrect behavior
+
+Concurrent booking requests could exceed the 20-requests-per-60-seconds limit.
+
+### Root cause
+
+Bucket read/update used a shared dict without a lock and included an artificial `time.sleep()` between trimming and appending.
+
+### Fix
+
+Protected the full trim-append-check sequence with `threading.Lock()` and removed the sleep.
+
+### Verification
+
+- Regression tests: `test_concurrent_rate_limiting`, `test_failed_booking_attempts_count_toward_rate_limit`, `test_rate_limiter_expires_old_timestamps`
+
+---
+
+## Bug: Duplicate reference codes under concurrency
+
+### Location
+
+- File: `app/services/reference.py`, `app/models.py`
+- Function: `next_reference_code`
+
+### Incorrect behavior
+
+Concurrent booking creation could issue duplicate `reference_code` values.
+
+### Root cause
+
+Counter increment was non-atomic and included a `time.sleep()` race window; the database had no uniqueness constraint on `reference_code`.
+
+### Fix
+
+Wrapped counter increment in a lock and added `unique=True` on `Booking.reference_code`.
+
+### Verification
+
+- Regression test: `tests/test_regression_concurrency.py::test_concurrent_reference_code_uniqueness`
+
+---
+
+## Bug: Concurrent cancellation created multiple refunds
+
+### Location
+
+- File: `app/routers/bookings.py`, `app/services/refunds.py`
+- Function: `cancel_booking`, `log_refund`
+
+### Incorrect behavior
+
+Multiple simultaneous cancel requests could succeed or create more than one `RefundLog`.
+
+### Root cause
+
+Cancellation status check, refund creation, and status update were not atomic; `log_refund()` committed separately before the booking status change.
+
+### Fix
+
+Added per-booking locks and a single transaction that creates the refund entry and marks the booking cancelled before commit.
+
+### Verification
+
+- Regression test: `tests/test_regression_concurrency.py::test_concurrent_cancellation`
+- After fix: 1×200, 4×409 `ALREADY_CANCELLED`, exactly one refund
+
+---
+
+## Bug: Room stats were inconsistent after concurrent bookings
+
+### Location
+
+- File: `app/services/stats.py`, `app/routers/rooms.py`
+- Function: `get`, `record_create`, `record_cancel`
+
+### Incorrect behavior
+
+`GET /rooms/{id}/stats` could under-count bookings and revenue after concurrent successful bookings.
+
+### Root cause
+
+Stats were maintained in a non-thread-safe in-memory dict with artificial delays between read and write.
+
+### Fix
+
+Changed `stats.get()` to derive count and revenue directly from confirmed bookings in the database.
+
+### Verification
+
+- Regression test: `tests/test_regression_concurrency.py::test_stats_after_concurrent_booking_burst`

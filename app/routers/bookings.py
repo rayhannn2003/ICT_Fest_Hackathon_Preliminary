@@ -1,5 +1,4 @@
 """Booking creation, listing, detail and cancellation."""
-import time
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
@@ -9,34 +8,21 @@ from .. import cache
 from ..auth import get_current_user
 from ..database import get_db
 from ..errors import AppError
-from ..models import Booking, Room, User
+from ..models import Booking, RefundLog, Room, User
 from ..schemas import BookingCreateRequest
 from ..serializers import serialize_booking
-from ..services import notifications, ratelimit, reference, stats
-from ..services.refunds import log_refund, refund_amount_cents, refund_percent_for_notice
+from ..services import locks, notifications, ratelimit, reference
+from ..services.refunds import (
+    create_refund_entry,
+    refund_amount_cents,
+    refund_percent_for_notice,
+)
 from ..timeutils import iso_utc, parse_input_datetime
 
 router = APIRouter(tags=["bookings"])
 
-MIN_DURATION_HOURS = 1
-MAX_DURATION_HOURS = 8
 QUOTA_LIMIT = 3
 QUOTA_WINDOW_HOURS = 24
-
-
-def _pricing_warmup() -> None:
-    # Warm the rate/pricing lookup used while checking for slot conflicts.
-    time.sleep(0.12)
-
-
-def _quota_audit() -> None:
-    # Record the quota check against the member's rolling window.
-    time.sleep(0.1)
-
-
-def _settlement_pause() -> None:
-    # Give the refund settlement a moment to register before finalizing.
-    time.sleep(0.12)
 
 
 def _has_conflict(db: Session, room_id: int, start: datetime, end: datetime) -> bool:
@@ -45,9 +31,8 @@ def _has_conflict(db: Session, room_id: int, start: datetime, end: datetime) -> 
         .filter(Booking.room_id == room_id, Booking.status == "confirmed")
         .all()
     )
-    _pricing_warmup()
-    for b in existing:
-        if b.start_time <= end and start <= b.end_time:
+    for booking in existing:
+        if booking.start_time < end and start < booking.end_time:
             return True
     return False
 
@@ -66,7 +51,6 @@ def _check_quota(db: Session, user_id: int, now: datetime, start: datetime) -> N
         )
         .count()
     )
-    _quota_audit()
     if count >= QUOTA_LIMIT:
         raise AppError(409, "QUOTA_EXCEEDED", "Booking quota exceeded")
 
@@ -100,27 +84,28 @@ def create_booking(
     if room is None:
         raise AppError(404, "ROOM_NOT_FOUND", "Room not found")
 
-    if _has_conflict(db, room.id, start, end):
-        raise AppError(409, "ROOM_CONFLICT", "Room already booked for this interval")
-
-    _check_quota(db, user.id, now, start)
-
     price_cents = room.hourly_rate_cents * duration_hours
-    booking = Booking(
-        room_id=room.id,
-        user_id=user.id,
-        start_time=start,
-        end_time=end,
-        status="confirmed",
-        reference_code=reference.next_reference_code(),
-        price_cents=price_cents,
-        created_at=now,
-    )
-    db.add(booking)
-    db.commit()
-    db.refresh(booking)
+    with locks.room_lock(room.id):
+        with locks.user_lock(user.id):
+            if _has_conflict(db, room.id, start, end):
+                raise AppError(409, "ROOM_CONFLICT", "Room already booked for this interval")
 
-    stats.record_create(room.id, price_cents)
+            _check_quota(db, user.id, now, start)
+
+            booking = Booking(
+                room_id=room.id,
+                user_id=user.id,
+                start_time=start,
+                end_time=end,
+                status="confirmed",
+                reference_code=reference.next_reference_code(),
+                price_cents=price_cents,
+                created_at=now,
+            )
+            db.add(booking)
+            db.commit()
+            db.refresh(booking)
+
     cache.invalidate_availability(room.id, start.date().isoformat())
     notifications.notify_created(booking)
 
@@ -156,12 +141,14 @@ def get_booking(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    booking = (
+    query = (
         db.query(Booking)
         .join(Room, Booking.room_id == Room.id)
         .filter(Booking.id == booking_id, Room.org_id == user.org_id)
-        .first()
     )
+    if user.role != "admin":
+        query = query.filter(Booking.user_id == user.id)
+    booking = query.first()
     if booking is None:
         raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
 
@@ -183,32 +170,31 @@ def cancel_booking(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    booking = (
-        db.query(Booking)
-        .join(Room, Booking.room_id == Room.id)
-        .filter(Booking.id == booking_id, Room.org_id == user.org_id)
-        .first()
-    )
-    if booking is None:
-        raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
-    if user.role != "admin" and booking.user_id != user.id:
-        raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
+    with locks.booking_lock(booking_id):
+        booking = (
+            db.query(Booking)
+            .join(Room, Booking.room_id == Room.id)
+            .filter(Booking.id == booking_id, Room.org_id == user.org_id)
+            .first()
+        )
+        if booking is None:
+            raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
+        if user.role != "admin" and booking.user_id != user.id:
+            raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
 
-    if booking.status == "cancelled":
-        raise AppError(409, "ALREADY_CANCELLED", "Booking already cancelled")
+        if booking.status == "cancelled":
+            raise AppError(409, "ALREADY_CANCELLED", "Booking already cancelled")
 
-    now = datetime.utcnow()
-    notice = booking.start_time - now
-    refund_percent = refund_percent_for_notice(notice)
-    refund_amount = refund_amount_cents(booking.price_cents, refund_percent)
+        now = datetime.utcnow()
+        notice = booking.start_time - now
+        refund_percent = refund_percent_for_notice(notice)
+        refund_amount = refund_amount_cents(booking.price_cents, refund_percent)
 
-    log_refund(db, booking, refund_amount)
+        create_refund_entry(db, booking, refund_amount)
+        booking.status = "cancelled"
+        db.commit()
+        db.refresh(booking)
 
-    _settlement_pause()
-    booking.status = "cancelled"
-    db.commit()
-
-    stats.record_cancel(booking.room_id, booking.price_cents)
     cache.invalidate_report(user.org_id)
     cache.invalidate_availability(booking.room_id, booking.start_time.date().isoformat())
     notifications.notify_cancelled(booking)

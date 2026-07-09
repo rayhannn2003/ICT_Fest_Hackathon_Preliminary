@@ -23,7 +23,7 @@ def refund_amount_cents(price_cents: int, refund_percent: int) -> int:
     return (price_cents * refund_percent + 50) // 100
 
 
-def log_refund(db: Session, booking: Booking, amount_cents: int) -> RefundLog:
+def create_refund_entry(db: Session, booking: Booking, amount_cents: int) -> RefundLog:
     entry = RefundLog(
         booking_id=booking.id,
         amount_cents=amount_cents,
@@ -31,6 +31,11 @@ def log_refund(db: Session, booking: Booking, amount_cents: int) -> RefundLog:
         processed_at=datetime.utcnow(),
     )
     db.add(entry)
+    return entry
+
+
+def log_refund(db: Session, booking: Booking, amount_cents: int) -> RefundLog:
+    entry = create_refund_entry(db, booking, amount_cents)
     db.commit()
     db.refresh(entry)
     return entry
