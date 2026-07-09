@@ -182,3 +182,109 @@ Changed to `timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)` so access tokens exp
 - Regression test: `tests/test_regression_auth.py::test_exact_token_expiration_durations`
 - Expected: `access_exp - access_iat == 900`
 - Actual after fix: 900 seconds
+
+---
+
+## Bug: Offset datetimes were not converted to UTC
+
+### Location
+
+- File: `app/timeutils.py`
+- Function: `parse_input_datetime`
+
+### Incorrect behavior
+
+Input such as `2030-01-10T16:00:00+06:00` was stored and returned as `16:00:00+00:00` instead of `10:00:00+00:00`, allowing equivalent intervals in different offsets to be treated as non-overlapping.
+
+### Root cause
+
+Offset-aware datetimes had `tzinfo` stripped with `.replace(tzinfo=None)` without calling `.astimezone(timezone.utc)` first.
+
+### Fix
+
+Normalize naive input as UTC and convert offset-aware input with `.astimezone(timezone.utc)` before storing as naive UTC.
+
+### Verification
+
+- Regression tests: `test_offset_input_converts_to_utc`, `test_equivalent_timezone_bookings_conflict`, `test_naive_input_treated_as_utc`
+- API: offset booking returned `10:00:00+00:00` for `16:00:00+06:00` input
+
+---
+
+## Bug: Invalid booking windows were accepted
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `create_booking`
+
+### Incorrect behavior
+
+- A 5-minute grace period allowed past `start_time` values.
+- `end_time == start_time` and `end_time < start_time` were accepted.
+- Durations below 1 hour were not rejected.
+
+### Root cause
+
+Validation used `start <= now - timedelta(seconds=300)` and only checked maximum duration, not minimum duration or ordering of start/end.
+
+### Fix
+
+Require `end > start`, `start > now` with no grace period, and validate duration in seconds with whole-hour, 1–8 hour bounds.
+
+### Verification
+
+- Regression tests: `test_end_equals_start_rejected`, `test_end_before_start_rejected`, `test_past_start_rejected`, `test_less_than_one_hour_rejected`, `test_more_than_eight_hours_rejected`
+- API: 90-minute booking returns HTTP 400 `INVALID_BOOKING_WINDOW`
+
+---
+
+## Bug: Refund boundary comparison was incorrect
+
+### Location
+
+- File: `app/routers/bookings.py`
+- Function: `cancel_booking`
+
+### Incorrect behavior
+
+- Exactly 48 hours notice received 50% instead of 100%.
+- Notice below 24 hours received 50% instead of 0%.
+
+### Root cause
+
+The code used `notice_hours > 48` (hour truncation) instead of `notice >= timedelta(hours=48)`, and the final `else` branch always returned 50%.
+
+### Fix
+
+Extracted `refund_percent_for_notice()` with `>= 48h → 100%`, `>= 24h → 50%`, otherwise `0%`.
+
+### Verification
+
+- Regression tests: `test_refund_percent_exactly_48_hours`, `test_refund_percent_just_below_48_hours`, `test_refund_percent_exactly_24_hours`, `test_refund_percent_just_below_24_hours`
+
+---
+
+## Bug: Refund half-cent values were truncated
+
+### Location
+
+- File: `app/services/refunds.py`, `app/routers/bookings.py`
+- Function: `log_refund`, `cancel_booking`
+
+### Incorrect behavior
+
+`101 cents × 50%` could produce different amounts in the cancel response (`round`) versus `RefundLog` (`int` truncation via float math).
+
+### Root cause
+
+Cancel used Python `round()` on floats while `log_refund` recalculated with `int(refund_dollars * 100)`, which truncates.
+
+### Fix
+
+Added `refund_amount_cents()` using half-up integer math `(price_cents * refund_percent + 50) // 100` and passed the same computed amount to both the response and `RefundLog`.
+
+### Verification
+
+- Regression tests: `test_refund_half_cent_rounding`, `test_cancel_response_matches_refund_log`
+- `101 × 50% = 51`, `1 × 50% = 1`

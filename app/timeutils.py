@@ -9,9 +9,11 @@ def parse_input_datetime(value: str) -> datetime:
     treated as UTC as-is.
     """
     dt = datetime.fromisoformat(value)
-    if dt.tzinfo is not None:
-        dt = dt.replace(tzinfo=None)
-    return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.replace(tzinfo=None)
 
 
 def iso_utc(dt: datetime) -> str:
